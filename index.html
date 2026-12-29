@@ -269,6 +269,23 @@
     margin-top: 10px;
   }
 
+  .result-map-slot .result-map { margin: 10px 0 0; }
+  .result-photos .check-btn { margin-top: 0; }
+
+  .list-notice {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 14px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--muted);
+  }
+  .list-notice[hidden] { display: none; }
+  .list-notice .check-btn { width: auto; margin-top: 0; padding: 11px 14px; white-space: nowrap; }
+
   .result-photo {
     width: 100%;
     border-radius: 8px;
@@ -533,6 +550,10 @@
 </header>
 
 <main>
+  <div class="list-notice" id="listNotice" role="status" hidden>
+    <span id="listNoticeText"></span>
+    <button class="check-btn" id="reloadBtn" hidden>再読み込み</button>
+  </div>
   <div id="deviceList" style="margin-top:0;"></div>
 
   <div class="add-section">
@@ -552,7 +573,7 @@
   <div class="storage-note">
     ※ 端末情報・位置情報はGoogleサーバー（Apps Script）に保存されます。ブラウザやアプリの表示状態に関わらず残ります。<br>
     ※ Webhook URL はサーバーにだけ保存し、このページには表示しません。<br>
-    ※ パスコードはこのブラウザに保存されます。共用の端末では、使い終わったら右上の「ロック」を押してください。
+    ※ パスコードと端末一覧はこのブラウザに保存されます。共用の端末では、使い終わったら右上の「ロック」を押してください。
   </div>
 </main>
 
@@ -566,9 +587,19 @@ const GAS_URL = 'https://script.google.com/macros/s/AKfycbwHg1qXOEsvzm1phHmw0bht
 const WEBHOOK_URL_PREFIX = 'https://trigger.macrodroid.com/';
 const SEND_LABEL = '位置情報 + 写真を送信';
 
-let devices = [];
+const DEVICES_KEY = 'deviceLocator.devices';
+const READ_ACTIONS = ['getDevices', 'getStatus'];
+const READ_TIMEOUT_MS = 20000;
+const WRITE_TIMEOUT_MS = 30000;
+
+let devices = null; // null は「一覧をまだ取得できていない」
 let editingId = null;
 let ACCESS_CODE = '';
+let session = 0;   // ロックするたびに増やし、ロック前に始めた通信の結果を捨てる
+let listEditing = false; // 追加・更新・削除は1件ずつ。応答の順が入れ替わると古い一覧に戻るため
+const sendingIds = new Set(); // 応答待ちの端末。ロックして入り直しても二重に送信しない
+let refreshSeq = 0; // 一覧取得が重なったとき、最後に始めた分だけを使う
+let listEdits = 0; // 追加・更新・削除のたびに増やし、それより前に始めた一覧取得の結果を捨てる
 
 const lockScreen = document.getElementById('lockScreen');
 const appRoot = document.getElementById('appRoot');
@@ -585,22 +616,59 @@ const inputUrl = document.getElementById('inputUrl');
 const saveAddBtn = document.getElementById('saveAddBtn');
 const cancelAddBtn = document.getElementById('cancelAddBtn');
 const toastEl = document.getElementById('toast');
+const listNotice = document.getElementById('listNotice');
+const listNoticeText = document.getElementById('listNoticeText');
+const reloadBtn = document.getElementById('reloadBtn');
 
 // GASへの呼び出しはすべてPOST（パスコードをURLに載せない）。
-// 通信エラーは { status: 'network' } として返す
+// 読み取りの通信エラーは1回だけやり直し、だめなら { status: 'network' }。
+// 書き込みは二重に実行しないようやり直さず、結果が分からなければ { status: 'unknown' }、
+// 圏外で送っていなければ { status: 'offline' } を返す
 async function api(action, params = {}, code = ACCESS_CODE) {
-  const body = new URLSearchParams({ action, code, ...params });
+  const body = new URLSearchParams({ action, code, ...params }).toString();
+  if (READ_ACTIONS.includes(action)) {
+    const first = await post(body, READ_TIMEOUT_MS);
+    return first || await post(body, READ_TIMEOUT_MS) || { status: 'network' };
+  }
+  if (navigator.onLine === false) return { status: 'offline' };
+  return await post(body, WRITE_TIMEOUT_MS) || { status: 'unknown' };
+}
+
+// 通信エラーと時間切れは null を返す
+async function post(body, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(GAS_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString()
+      body,
+      signal: controller.signal
     });
     const data = await res.json();
     return (data && typeof data === 'object') ? data : { status: 'error' };
   } catch (e) {
-    return { status: 'network' };
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+function loadSavedDevices() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DEVICES_KEY));
+    return saved && Array.isArray(saved.devices) ? saved : null;
+  } catch (e) { return null; }
+}
+
+// 一覧だけを保存する。位置情報と写真は保存しない
+function saveDevices() {
+  // 別のタブでロックされていたら、消した一覧を書き戻さない
+  if (!devices || getStoredCode() !== ACCESS_CODE) return;
+  const list = devices.map(({ id, name, lastSent }) => ({ id, name, lastSent }));
+  try {
+    localStorage.setItem(DEVICES_KEY, JSON.stringify({ devices: list, savedAt: new Date().toISOString() }));
+  } catch (e) { /* 保存できない環境では毎回取得する */ }
 }
 
 function getStoredCode() {
@@ -612,24 +680,70 @@ function storeCode(code) {
 }
 
 function clearStoredCode() {
-  try { localStorage.removeItem('accessCode'); } catch (e) { /* 何もしない */ }
+  try {
+    localStorage.removeItem('accessCode');
+    localStorage.removeItem(DEVICES_KEY);
+  } catch (e) { /* 何もしない */ }
 }
 
-async function boot() {
+// パスコードを保存済みなら、通信を待たずに前回の一覧を出してから更新する
+function boot() {
   const stored = getStoredCode();
-  if (stored) {
-    const result = await api('getDevices', {}, stored);
-    if (result.status === 'ok') {
-      ACCESS_CODE = stored;
-      devices = result.devices || [];
-      showApp();
-      return;
-    }
-    if (result.status === 'unauthorized') clearStoredCode();
+  if (!stored) {
+    lockCodeInput.focus();
+    return;
   }
-  lockScreen.style.display = 'flex';
-  lockCodeInput.focus();
+  ACCESS_CODE = stored;
+  const saved = loadSavedDevices();
+  if (saved) devices = saved.devices;
+  showApp();
+  refreshDevices();
 }
+
+function showNotice(text, canReload) {
+  listNoticeText.textContent = text;
+  reloadBtn.hidden = !canReload;
+  listNotice.hidden = !text;
+}
+
+async function refreshDevices() {
+  const startedSession = session;
+  const startedEdits = listEdits;
+  const seq = ++refreshSeq;
+  showNotice(devices ? '前回の内容です。更新中...' : '読み込み中...', false);
+
+  const result = await api('getDevices');
+  if (startedSession !== session || seq !== refreshSeq) return;
+  if (startedEdits !== listEdits) return; //追加・更新・削除の応答のほうが新しい
+
+  if (result.status === 'ok') {
+    applyDevices(result.devices);
+  } else if (result.status === 'unauthorized') {
+    lockAgain();
+    lockError.textContent = 'パスコードが違います';
+  } else if (devices) {
+    const saved = loadSavedDevices();
+    showNotice('更新できませんでした' + (saved ? `（${formatDateTime(saved.savedAt)}の内容）` : ''), true);
+  } else {
+    showNotice('端末一覧を取得できませんでした', true);
+  }
+}
+
+// サーバーから届いた一覧を画面と保存分に反映する
+function applyDevices(list) {
+  const before = devices || [];
+  devices = (list || []).map(d => {
+    // 取得中に送信した場合、古い送信時刻で上書きしない
+    const old = before.find(b => b.id === d.id);
+    const keepOld = old && old.lastSent && new Date(old.lastSent) > new Date(d.lastSent || 0);
+    return keepOld ? { ...d, lastSent: old.lastSent } : d;
+  });
+  saveDevices();
+  showNotice('', false);
+  render();
+}
+
+reloadBtn.addEventListener('click', refreshDevices);
 
 function showApp() {
   lockScreen.style.display = 'none';
@@ -639,7 +753,7 @@ function showApp() {
 
 async function attemptUnlock() {
   const code = lockCodeInput.value.trim();
-  if (!code) return;
+  if (!code || unlockBtn.disabled) return; // Enterの連打で二重に解除しない
 
   unlockBtn.disabled = true;
   unlockBtn.textContent = '確認中...';
@@ -650,8 +764,8 @@ async function attemptUnlock() {
   if (result.status === 'ok') {
     ACCESS_CODE = code;
     storeCode(code);
-    devices = result.devices || [];
     lockCodeInput.value = '';
+    applyDevices(result.devices);
     showApp();
   } else if (result.status === 'unauthorized') {
     lockError.textContent = 'パスコードが違います';
@@ -663,11 +777,19 @@ async function attemptUnlock() {
   unlockBtn.textContent = '解除';
 }
 
-// この端末に保存したパスコードを消して、ロック画面に戻す
+// この端末に保存したパスコードと一覧を消して、ロック画面に戻す
 function lockAgain() {
   clearStoredCode();
+  closeApp();
+}
+
+function closeApp() {
+  session++;
   ACCESS_CODE = '';
-  devices = [];
+  devices = null;
+  showNotice('', false);
+  lockError.textContent = '';
+  toastEl.classList.remove('show');
   deviceListEl.innerHTML = '';
   resetForm();
   appRoot.style.display = 'none';
@@ -680,6 +802,10 @@ lockCodeInput.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter') attemptUnlock();
 });
 lockAgainBtn.addEventListener('click', lockAgain);
+// 別のタブでロックされたら、このタブも閉じる（key が null は保存内容の全消去）
+window.addEventListener('storage', (ev) => {
+  if ((ev.key === 'accessCode' || ev.key === null) && ACCESS_CODE && !getStoredCode()) closeApp();
+});
 
 let toastTimer = null;
 function showToast(msg) {
@@ -694,6 +820,8 @@ function showToast(msg) {
 function failureMessage(result, fallback) {
   if (result.status === 'unauthorized') return 'パスコードが無効です。右上の「ロック」から入り直してください';
   if (result.status === 'network') return '通信に失敗しました';
+  if (result.status === 'offline') return '圏外のため送信していません';
+  if (result.status === 'unknown') return '反映されたか不明です。一覧を確認してください';
   if (result.status === 'busy') return '混み合っています。少し待ってからやり直してください';
   return result.message || fallback;
 }
@@ -705,14 +833,53 @@ function formatDateTime(iso) {
   return d.toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+function lastSentText(d) {
+  return d.lastSent ? '前回送信：' + formatDateTime(d.lastSent) : '未送信';
+}
+
+// 裏で一覧を更新しても、操作中のボタンや表示中の位置が消えないよう、同じ端末のカードは作り直さない
 function render() {
+  if (!devices) {
+    deviceListEl.innerHTML = '';
+    return;
+  }
   if (devices.length === 0) {
     deviceListEl.innerHTML = `<div class="empty-state">まだ端末が登録されていません。<br>下の「＋ 端末を追加」から登録してください。</div>`;
     return;
   }
 
-  deviceListEl.innerHTML = devices.map(d => `
-    <div class="device-card" data-id="${escapeHtml(d.id)}">
+  const oldCards = new Map([...deviceListEl.querySelectorAll('.device-card')].map(c => [c.dataset.id, c]));
+  const cards = devices.map(d => {
+    const card = oldCards.get(String(d.id));
+    if (!card) return createCard(d);
+    updateCard(card, d);
+    return card;
+  });
+  [...deviceListEl.children].forEach(el => { if (!cards.includes(el)) el.remove(); });
+  cards.forEach((card, i) => {
+    if (deviceListEl.children[i] !== card) deviceListEl.insertBefore(card, deviceListEl.children[i] || null);
+  });
+}
+
+function updateCard(card, d) {
+  const nameEl = card.querySelector('.device-name');
+  if (nameEl.textContent !== String(d.name)) {
+    nameEl.textContent = d.name;
+    card.querySelector('.result-area').innerHTML = ''; // 位置は端末名で引くので、前の名前の結果は消す
+  }
+  const sent = String(d.lastSent || '');
+  if (card.dataset.lastSent !== sent) {
+    card.dataset.lastSent = sent;
+    const statusEl = card.querySelector('.device-status');
+    statusEl.classList.remove('sent', 'error');
+    statusEl.textContent = lastSentText(d);
+  }
+}
+
+function createCard(d) {
+  const holder = document.createElement('div');
+  holder.innerHTML = `
+    <div class="device-card" data-id="${escapeHtml(d.id)}" data-last-sent="${escapeHtml(d.lastSent || '')}">
       <div class="device-row">
         <div class="device-name">${escapeHtml(d.name)}</div>
         <div class="device-card-actions">
@@ -720,15 +887,15 @@ function render() {
           <button class="device-edit-btn device-delete-btn" data-action="delete">削除</button>
         </div>
       </div>
-      <div class="device-status">${d.lastSent ? '前回送信：' + escapeHtml(formatDateTime(d.lastSent)) : '未送信'}</div>
+      <div class="device-status">${escapeHtml(lastSentText(d))}</div>
       <button class="send-btn" data-action="send">
         <span class="radar-ring"></span>
         <span class="btn-label">${SEND_LABEL}</span>
       </button>
       <button class="check-btn" data-action="check">最新の位置情報を確認</button>
       <div class="result-area"></div>
-    </div>
-  `).join('');
+    </div>`;
+  return holder.firstElementChild;
 }
 
 // カード内のボタンはイベント委譲で受ける（idをonclickの文字列に埋め込まない）
@@ -737,9 +904,9 @@ deviceListEl.addEventListener('click', (ev) => {
   if (!btn) return;
   const card = btn.closest('.device-card');
   if (!card) return;
-  const handlers = { edit: startEdit, delete: deleteDevice, send: sendRequest, check: checkStatus };
+  const handlers = { edit: startEdit, delete: deleteDevice, send: sendRequest, check: checkStatus, map: showMap, photo: showPhoto };
   const handler = handlers[btn.dataset.action];
-  if (handler) handler(card.dataset.id, card);
+  if (handler) handler(card.dataset.id, card, btn);
 });
 
 function escapeHtml(str) {
@@ -753,6 +920,11 @@ async function sendRequest(id, card) {
   const device = devices.find(d => d.id === id);
   if (!device) return;
 
+  if (sendingIds.has(id)) {
+    showToast('前の送信の応答を待っています');
+    return;
+  }
+
   const btn = card.querySelector('.send-btn');
   const ring = card.querySelector('.radar-ring');
   const label = card.querySelector('.btn-label');
@@ -764,17 +936,30 @@ async function sendRequest(id, card) {
   void ring.offsetWidth;
   ring.classList.add('active');
 
+  const startedSession = session;
+  sendingIds.add(id);
   const result = await api('trigger', { id });
+  sendingIds.delete(id);
+  if (startedSession !== session) return;
 
   statusEl.classList.remove('sent', 'error');
   if (result.status === 'ok') {
-    device.lastSent = result.lastSent;
+    // 待っている間に一覧が更新されていることがあるので、今の一覧から探し直す
+    const current = devices.find(d => d.id === id);
+    if (current) current.lastSent = result.lastSent;
+    card.dataset.lastSent = String(result.lastSent || '');
+    saveDevices();
     btn.classList.add('sent-flash');
     label.textContent = '送信しました ✓';
     statusEl.textContent = '前回送信：' + formatDateTime(result.lastSent) +
       (result.lastSentSaved === false ? '（送信時刻は記録できませんでした）' : '');
     statusEl.classList.add('sent');
     showToast(device.name + ' のMacroDroidを起動しました');
+  } else if (result.status === 'unknown') {
+    label.textContent = '応答なし';
+    statusEl.textContent = '届いたか確認できませんでした';
+    statusEl.classList.add('error');
+    refreshDevices(); // 届いていれば、前回送信の時刻が新しくなる
   } else {
     label.textContent = '送信失敗';
     statusEl.textContent = 'エラー：' + failureMessage(result, '送信に失敗しました');
@@ -792,18 +977,27 @@ async function sendRequest(id, card) {
 async function deleteDevice(id) {
   const device = devices.find(d => d.id === id);
   if (!device) return;
+  if (listEditing) {
+    showToast('前の操作の応答を待っています');
+    return;
+  }
 
   const ok = confirm(`「${device.name}」を削除します。よろしいですか？`);
   if (!ok) return;
 
+  const startedSession = session;
+  listEditing = true;
   const result = await api('deleteDevice', { id });
+  listEditing = false;
+  if (startedSession !== session) return;
   if (result.status !== 'ok') {
     showToast(failureMessage(result, '削除に失敗しました'));
+    if (result.status === 'unknown') refreshDevices();
     return;
   }
 
-  devices = result.devices;
-  render();
+  listEdits++;
+  applyDevices(result.devices);
   showToast(device.name + ' を削除しました');
 
   // 編集中だった端末を削除した場合はフォームも閉じる
@@ -856,20 +1050,31 @@ saveAddBtn.addEventListener('click', async () => {
     return;
   }
 
+  if (listEditing) {
+    showToast('前の操作の応答を待っています');
+    return;
+  }
+
+  listEditing = true;
   saveAddBtn.disabled = true;
+  const startedSession = session;
+  const savingId = editingId;
   const result = editingId
     ? await api('updateDevice', { id: editingId, name, webhookUrl: url })
     : await api('addDevice', { name, webhookUrl: url });
   saveAddBtn.disabled = false;
+  listEditing = false;
+  if (startedSession !== session) return;
 
   if (result.status !== 'ok') {
     showToast(failureMessage(result, '保存に失敗しました'));
+    if (result.status === 'unknown') refreshDevices();
     return;
   }
 
-  devices = result.devices;
-  render();
-  resetForm();
+  listEdits++;
+  applyDevices(result.devices);
+  if (editingId === savingId) resetForm(); // 待っている間に別の端末の編集を始めていたら、その入力を残す
   showToast('保存しました');
 });
 
@@ -902,9 +1107,14 @@ async function checkStatus(id, card) {
   btn.disabled = true;
   btn.textContent = '確認中...';
 
+  const startedSession = session;
   const result = await api('getStatus', { device: device.name });
+  if (startedSession !== session) return;
 
-  if (result.status === 'notfound') {
+  const current = devices.find(d => d.id === id);
+  if (!current || current.name !== device.name) {
+    // 待っている間に名前が変わったら、前の名前の結果は出さない
+  } else if (result.status === 'notfound') {
     const known = result.knownDevices || [];
     resultEl.innerHTML = resultMessage(known.length
       ? `「${device.name}」の位置情報は届いていません。届いている端末名：${known.join('、')}（端末名をメールの件名と揃えてください）`
@@ -917,24 +1127,26 @@ async function checkStatus(id, card) {
     const mapUrl = coords
       ? `https://www.google.com/maps?q=${encodeURIComponent(coords)}`
       : null;
-    const mapEmbed = coords
-      ? `<iframe class="result-map" src="${escapeHtml(`https://maps.google.com/maps?q=${encodeURIComponent(coords)}&z=16&hl=ja&output=embed`)}" title="端末の位置地図" loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen></iframe>`
+    // 地図（約700KB）と写真は通信量が大きいので、ボタンを押したときだけ読み込む
+    const mapSlot = coords
+      ? `<div class="result-map-slot"><button class="check-btn" data-action="map" data-coords="${escapeHtml(coords)}">地図を表示</button></div>`
       : '';
     const photoItems = (data.photoUrls || [])
-      .map(u => `<img class="result-photo" src="${escapeHtml(u)}" alt="端末周辺の写真">`)
+      .map((u, i) => `<button class="check-btn" data-action="photo" data-url="${escapeHtml(u)}" data-label="写真${i + 1}">写真${i + 1}を表示</button>`)
       .join('');
     const photos = photoItems ? `<div class="result-photos">${photoItems}</div>` : '';
     const lines = [];
     if (coords) lines.push('位置：' + formatDateTime(data.locationAt || data.timestamp));
     if (data.photoAt) lines.push('写真：' + formatDateTime(data.photoAt));
     if (data.battery != null) lines.push('電池：' + data.battery + '%');
+    if (coords) lines.push('緯度経度：' + coords);
 
     resultEl.innerHTML = resultBox(`
-      ${mapEmbed}
       <div class="result-row">
         <span class="result-time">${escapeHtml(lines.join(' / '))}</span>
         ${mapUrl ? `<a class="result-map-link" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener">地図で開く →</a>` : ''}
       </div>
+      ${mapSlot}
       ${photos}
     `);
   }
@@ -943,7 +1155,37 @@ async function checkStatus(id, card) {
   btn.textContent = '最新の位置情報を確認';
 }
 
+function showMap(id, card, btn) {
+  const frame = document.createElement('iframe');
+  frame.className = 'result-map';
+  frame.title = '端末の位置地図';
+  frame.referrerPolicy = 'no-referrer-when-downgrade';
+  frame.allowFullscreen = true;
+  frame.src = `https://maps.google.com/maps?q=${encodeURIComponent(btn.dataset.coords)}&z=16&hl=ja&output=embed`;
+  btn.replaceWith(frame);
+}
+
+function showPhoto(id, card, btn) {
+  const label = btn.dataset.label;
+  const img = new Image();
+  img.className = 'result-photo';
+  img.alt = '端末周辺の' + label;
+  btn.disabled = true;
+  btn.textContent = '読み込み中...';
+  img.onload = () => btn.replaceWith(img);
+  img.onerror = () => {
+    btn.disabled = false;
+    btn.textContent = label + 'の表示に失敗（再試行）';
+  };
+  img.src = btn.dataset.url;
+}
+
 boot();
+
+// 2回目以降は、電波が弱いときや圏外でもページを開けるようにする
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => { /* 使えない環境では毎回読み込む */ });
+}
 </script>
 
 </body>
